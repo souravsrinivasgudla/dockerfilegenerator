@@ -88,6 +88,29 @@ SAMPLES = {
             "app.listen(process.env.PORT || 3000, '0.0.0.0');\n"
         ),
     },
+    # Hostile to the script's heuristics: the app is 3 levels deep, with a decoy worker service.
+    "deep_layout": {
+        "README.md": "# monorepo\nservices/api is the HTTP API. services/worker is a batch job, not a web service.\n",
+        "services/api/requirements.txt": "fastapi\nuvicorn\n",
+        "services/api/src/api/__init__.py": "",
+        "services/api/src/api/main.py": (
+            "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n"
+            "@app.get('/')\ndef root():\n    return {'status': 'ok'}\n"
+        ),
+        "services/worker/requirements.txt": "requests\n",
+        "services/worker/worker.py": "import time\n\nwhile True:\n    time.sleep(60)\n",
+    },
+    # Hostile to the script: it has no Go support at all.
+    "go_service": {
+        "go.mod": "module example.com/svc\n\ngo 1.22\n",
+        "main.go": (
+            "package main\n\nimport (\n\t\"fmt\"\n\t\"net/http\"\n\t\"os\"\n)\n\n"
+            "func main() {\n\tport := os.Getenv(\"PORT\")\n\tif port == \"\" {\n\t\tport = \"8080\"\n\t}\n"
+            "\thttp.HandleFunc(\"/\", func(w http.ResponseWriter, r *http.Request) {\n"
+            "\t\tfmt.Fprint(w, `{\"status\":\"ok\"}`)\n\t})\n"
+            "\thttp.ListenAndServe(\"0.0.0.0:\"+port, nil)\n}\n"
+        ),
+    },
 }
 
 PASS = {"success", "success_with_warnings"}   # "it builds AND the container runs"
@@ -100,6 +123,17 @@ LABEL = {
     "timeout": "TIMEOUT",
     "error": "ERROR",
 }
+
+
+def stale_samples(dest: Path) -> list[str]:
+    """Sample files that differ from what this version of benchmark.py expects."""
+    stale = []
+    for name, files in SAMPLES.items():
+        for rel, content in files.items():
+            p = dest / name / rel
+            if p.exists() and p.read_text(encoding="utf-8", errors="replace") != content:
+                stale.append(f"{name}/{rel}")
+    return stale
 
 
 def init_samples(dest: Path, force: bool) -> None:
@@ -127,7 +161,8 @@ def check_environment(models: list[str]) -> list[str]:
     except (FileNotFoundError, subprocess.TimeoutExpired):
         problems.append("Docker not found or not responding.")
     try:
-        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=5) as r:
+        ollama_host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+        with urllib.request.urlopen(f"{ollama_host}/api/tags", timeout=5) as r:
             have = {m["name"] for m in json.load(r).get("models", [])}
         for m in models:
             if m not in have and f"{m}:latest" not in have:
@@ -153,6 +188,13 @@ def cleanup_docker(tag: str, keep_images: bool) -> None:
 # --------------------------------------------------------------------------- #
 # One run
 # --------------------------------------------------------------------------- #
+def progress_from_log(text: str) -> int:
+    """How far a killed run got: Dockerfile versions written (agent) or attempts started (script)."""
+    writes = len(re.findall(r"Saved as Dockerfile\.generated \(write", text))
+    attempts = [int(n) for n in re.findall(r"=== Attempt (\d+)", text)]
+    return writes or (max(attempts) if attempts else 0)
+
+
 def run_one(args, project: Path, model: str, run_no: int, out_dir: Path) -> dict:
     slug = re.sub(r"[^a-z0-9]+", "-", model.lower()).strip("-")
     tag = f"bench-{project.name.lower().replace('_', '-')}-{slug}:latest"
@@ -178,7 +220,11 @@ def run_one(args, project: Path, model: str, run_no: int, out_dir: Path) -> dict
             log = (p.stdout or "") + "\n--- stderr ---\n" + (p.stderr or "")
         except subprocess.TimeoutExpired as e:
             rec["status"] = "timeout"
-            log = f"TIMEOUT after {args.timeout}s\n{e.stdout or ''}"
+            partial = e.stdout or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", "replace")
+            log = f"TIMEOUT after {args.timeout}s\n{partial}"
+            rec["attempts"] = progress_from_log(partial)
         rec["seconds"] = round(time.time() - t0, 1)
 
         if result_file.exists():
@@ -244,6 +290,17 @@ def fair_section(records: list[dict], models: list[str]) -> list[str]:
     return out
 
 
+def timeout_note(records: list[dict], models: list[str]) -> list[str]:
+    out = []
+    for m in models:
+        rs = [r for r in records if r["model"] == m]
+        t = [r for r in rs if r["status"] == "timeout"]
+        if t:
+            out.append(f"- {m}: {len(t)} of {len(rs)} runs hit the time limit. Those say 'too slow within the "
+                       "limit', not necessarily 'wrong'. Read their logs before drawing conclusions.")
+    return (["", "## Timeouts", ""] + out) if out else []
+
+
 def build_report(records: list[dict], models: list[str]) -> str:
     projects = sorted({r["project"] for r in records})
     lines = ["# Dockerfile generation benchmark", ""]
@@ -269,6 +326,7 @@ def build_report(records: list[dict], models: list[str]) -> str:
         lines.append(f"| {m} | {len(rs)} | {len(ok)}/{len(rs)} ({100 * len(ok) // len(rs)}%) | "
                      f"{att} | {statistics.mean(secs):.0f} | {statistics.median(secs):.0f} |")
 
+    lines += timeout_note(records, models)
     lines += fair_section(records, models)
     lines += ["", "Legend: OK = built, container started and answered, no lint warnings. "
               "OK* = runs but lint warnings remain. BUILD-ONLY = builds but the container never "
@@ -292,9 +350,11 @@ def main() -> None:
     ap.add_argument("--timeout", type=int, default=1200, help="seconds allowed per run")
     ap.add_argument("--dockergen", type=Path, default=None,
                     help="path to the generator script (default: dockergen.py or generate_dockerfile.py next to this file)")
-    ap.add_argument("--out", type=Path, default=Path("bench_results"))
+    ap.add_argument("--out", type=Path, default=None,
+                    help="results folder (default: bench_results/<generator name>[_<gen-args>])")
     ap.add_argument("--keep-images", action="store_true")
-    ap.add_argument("--gen-args", default="", help='extra flags for the generator, e.g. "--single-stage"')
+    ap.add_argument("--allow-stale", action="store_true", help="run even if sample projects are out of date")
+    ap.add_argument("--gen-args", default="", help='extra flags for the generator. Use the = form: --gen-args=--hints')
     ap.add_argument("--skip-preflight", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
@@ -315,6 +375,12 @@ def main() -> None:
         projects = [p for p in projects if p.name in args.only]
     if not projects:
         sys.exit("No projects to run.")
+    stale = [] if args.allow_stale else stale_samples(args.projects)
+    if stale:
+        sys.exit("Your sample projects are out of date (they differ from this benchmark.py), so results "
+                 "would be unfair. For example the sample apps must read the PORT variable to be able to "
+                 "listen on 8080.\nOut of date: " + ", ".join(stale) +
+                 "\nFix: python benchmark.py --init --force   (or pass --allow-stale)")
     here = Path(__file__).resolve().parent
     if args.dockergen is None:
         args.dockergen = next((here / n for n in ("dockergen.py", "generate_dockerfile.py")
@@ -327,6 +393,11 @@ def main() -> None:
                  "Replace its contents with the latest dockergen.py; its first output line should be "
                  "'dockergen v11'.")
     print(f"Using generator: {args.dockergen}")
+    if args.out is None:
+        label = args.dockergen.stem
+        extra = re.sub(r"[^a-z0-9]+", "", (args.gen_args or "").lower())
+        args.out = Path("bench_results") / (label + ("_" + extra if extra else ""))
+    print(f"Results will be saved in: {args.out}")
 
     if not args.skip_preflight:
         problems = check_environment(args.models)

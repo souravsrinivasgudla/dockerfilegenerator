@@ -51,6 +51,12 @@ Rules (ALL are required):
 - Add a HEALTHCHECK that works WITHOUT curl (slim images do not have it): use the exact python
   or node one-liner given in the hints.
 - Use a CMD in exec form.
+- Shell-script projects (.sh entry point): install EVERY external command the script runs
+  (the Detected hints give the exact apt/apk line and the right base image). Do not invent CLI
+  flags for CMD; ENV only overrides a port if the script reads that environment variable. Replace
+  an unconditional port assignment in the copied script instead.
+  If the hints say a script has CRLF line endings, add right after its COPY:
+  RUN sed -i 's/\r$//' <script.sh>
 - Only use files and commands that exist in the project context provided.
 - Use the "Detected hints" section of the context for the CMD, port, install and HEALTHCHECK lines.
 - Only use gunicorn or uvicorn if it appears in requirements.txt.
@@ -211,6 +217,159 @@ def third_party_imports(base: Path) -> list[str]:
     return sorted(PIP_NAMES.get(n, n) for n in found)
 
 
+
+SHELL_TOOLS = {
+    # command: (debian package, alpine package or None when alpine has no equivalent)
+    "nc": ("netcat-openbsd", "netcat-openbsd"),
+    "netcat": ("netcat-openbsd", "netcat-openbsd"),
+    "bash": ("bash", "bash"),
+    "fortune": ("fortune-mod", "fortune"),
+    "cowsay": ("cowsay", None),
+    "curl": ("curl", "curl"),
+    "wget": ("wget", "wget"),
+    "jq": ("jq", "jq"),
+    "git": ("git", "git"),
+    "python3": ("python3", "python3"),
+    "socat": ("socat", "socat"),
+    "openssl": ("openssl", "openssl"),
+}
+
+
+def find_shell_scripts(root: Path, max_depth: int = 2) -> list[Path]:
+    """Shell scripts in the project, shallow ones first (same traversal as the lint rules)."""
+    base = len(root.parts)
+    found = []
+    for d, dirs, files in os.walk(root):
+        if len(Path(d).parts) - base >= max_depth:
+            dirs[:] = []
+        dirs[:] = [x for x in dirs if x not in IGNORE_DIRS and not x.startswith(".")]
+        found += [Path(d) / f for f in files if f.lower().endswith((".sh", ".bash"))]
+    return sorted(found)
+
+
+def has_crlf(p: Path) -> bool:
+    try:
+        return b"\r\n" in p.read_bytes()[:8000]
+    except OSError:
+        return False
+
+
+def shell_hints(root: Path, multi_stage: bool = True) -> str | None:
+    """Advice for projects whose entry point is a shell script (a wisecow.sh-style service)."""
+    scripts = find_shell_scripts(root)
+    if not scripts:
+        return None
+    entry = next((s for s in scripts if s.stem.lower() in
+                  ("entrypoint", "start", "run", "server", "app", "main")), scripts[0])
+    rel = entry.relative_to(root).as_posix()
+    try:
+        text = entry.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    code = "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+    used = []
+    for cmd in SHELL_TOOLS:
+        if cmd == "netcat" and "nc" in used:
+            continue
+        if re.search(r"(?<![\w./-])" + re.escape(cmd) + r"(?![\w./-])", code):
+            used.append(cmd)
+    first_line = text.splitlines()[0] if text.splitlines() else ""
+    needs_bash = ("bash" in used or "bash" in first_line
+                  or "function " in code or "[[" in code)
+    if needs_bash and "bash" not in used:
+        used.append("bash")
+    P = TARGET_PORT
+    pm = re.search(r"^\s*([A-Z][A-Z0-9_]*)\s*=\s*(\d{2,5})\s*$", code, re.M)
+    port_var, port_default = (pm.group(1), pm.group(2)) if pm else (None, None)
+    nc_flag_issue = bool(re.search(r"\bnc\s+[^\n|;&]*-[A-Za-z]*N", code))
+    missing_on_alpine = [c for c in used if SHELL_TOOLS[c][1] is None]
+    writes_runtime = bool(re.search(r"\b(mkfifo|mktemp)\b", code))
+    crlf = has_crlf(entry)
+    base = "debian:bookworm-slim" if (missing_on_alpine or nc_flag_issue) else "alpine:3.20"
+
+    lines = [f"Shell-script project: the entry point is a shell script, NOT Python/Node. "
+             f"Entry script: '{rel}'."]
+    if used:
+        lines.append("External commands the script runs: " + ", ".join(used)
+                     + " - install ALL of them in the FINAL stage (packages installed in a builder "
+                       "stage do NOT carry over to the final stage).")
+    for c in missing_on_alpine:
+        lines.append(f"- '{c}' is NOT available in Alpine 3.20 main/community repositories "
+                     f"('apk add {c}' fails with \"no such package\"). Use debian:bookworm-slim, where it "
+                     "is a normal apt package.")
+    if nc_flag_issue:
+        lines.append("- The script calls 'nc -N' (or similar flags): BusyBox nc on alpine does not "
+                     "support -N. Debian's netcat-openbsd does.")
+    if port_var:
+        lines.append(f"The script unconditionally assigns {port_var}={port_default}; Docker ENV will NOT "
+                     f"override this shell assignment. It does NOT parse command-line flags, so do NOT add "
+                     f"\"-p {P}\" to CMD. In the builder, replace the assignment after COPY with: "
+                     f"RUN sed -i 's/^[[:space:]]*{port_var}[[:space:]]*=[[:space:]]*{port_default}"
+                     f"[[:space:]]*$/{port_var}={P}/' {entry.name}")
+    else:
+        lines.append(f"No port variable was detected: read how the script chooses its port and make it listen "
+                     f"on 0.0.0.0:{P}. Use ENV only if the script reads that environment variable; do not "
+                     "invent CLI flags.")
+    if writes_runtime:
+        lines.append("The script creates files in its working directory at runtime (mkfifo/mktemp), so "
+                     "/app must be writable by the runtime user: chown -R appuser:appuser /app BEFORE "
+                     "the USER instruction.")
+    if crlf:
+        lines.append(f"IMPORTANT: '{rel}' has Windows CRLF line endings. Inside the container every line "
+                     f"then fails with ': not found' and 'bad variable name'. Add this directly after its "
+                     f"COPY:\n  RUN sed -i 's/\\r$//' {entry.name}\n"
+                     "No other fix will work until the line endings are stripped.")
+
+    deb_pkgs = sorted({SHELL_TOOLS[c][0] for c in used})
+    if "fortune" in used:
+        deb_pkgs.append("fortunes-min")          # fortune-mod ships no data files on Debian
+    if needs_bash and "bash" not in deb_pkgs:
+        deb_pkgs.append("bash")
+    alp_pkgs = sorted({SHELL_TOOLS[c][1] for c in used if SHELL_TOOLS[c][1]})
+
+    shape = ["",
+             "Use exactly this shape (multi-stage: the builder normalizes the script, applies any hardcoded "
+             "port change, and syntax-checks; the final stage installs the runtime tools):",
+             "",
+             f"FROM {base} AS builder",
+             "WORKDIR /app",
+             f"COPY {rel} .",
+             ("RUN " + " && ".join(
+                 ([f"sed -i 's/\\r$//' {entry.name}"] if crlf else [])
+                 + ([f"sed -i 's/^[[:space:]]*{port_var}[[:space:]]*=[[:space:]]*{port_default}"
+                     f"[[:space:]]*$/{port_var}={P}/' {entry.name}"] if port_var else [])
+                 + [f"sh -n {entry.name}"])),
+             "",
+             f"FROM {base}"]
+    if base.startswith("debian"):
+        shape.append('ENV PATH="/usr/games:$PATH"')
+        shape.append("RUN apt-get update && apt-get install --no-install-recommends -y "
+                     + " ".join(deb_pkgs) + " && rm -rf /var/lib/apt/lists/*")
+    else:
+        shape.append("RUN apk add --no-cache " + " ".join(alp_pkgs))
+    shape += ["WORKDIR /app",
+              f"COPY --from=builder /app/{entry.name} /app/{entry.name}"]
+    shape.append("RUN adduser -D appuser && chown -R appuser:appuser /app" if base.startswith("alpine")
+                 else "RUN useradd --create-home appuser && chown -R appuser:appuser /app")
+    shape += ["USER appuser",
+              f"EXPOSE {P}"]
+    if base.startswith("debian"):
+        shape.append(f'HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 '
+                     f'CMD ["bash", "-c", "echo > /dev/tcp/127.0.0.1/{P}"]')
+    else:
+        shape.append(f"HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 "
+                     f"CMD wget -q -O /dev/null http://127.0.0.1:{P}/ || exit 1")
+    shape.append(f'CMD ["bash", "{entry.name}"]' if needs_bash else f'CMD ["sh", "{entry.name}"]')
+    if base.startswith("debian"):
+        shape += ["",
+                  "Note: on Debian the fortune/cowsay binaries live in /usr/games, which is why the "
+                  "ENV PATH line is required.",
+                  "If cowsay is dropped you may use alpine:3.20 with: RUN apk add --no-cache "
+                  + (" ".join(alp_pkgs) or "bash")
+                  + " and the alpine wget HEALTHCHECK shown above."]
+    return "\n".join(lines + shape)
+
+
 def node_hints(root: Path, multi_stage: bool = True) -> str | None:
     pj = root / "package.json"
     if not pj.is_file():
@@ -279,6 +438,23 @@ def detect_hints(root: Path, multi_stage: bool = True) -> str:
         nh = node_hints(root, multi_stage)
         if nh:
             return "## Detected hints\n" + nh
+    looks_python = (bool(py_nested)
+                    or any((root / n).is_file() for n in ("requirements.txt", "pyproject.toml", "Pipfile", "setup.py"))
+                    or any(root.glob("*.py"))
+                    or any(p for p in root.glob("*/*.py") if p.parent.name not in IGNORE_DIRS))
+    if not looks_python:
+        sh = shell_hints(root, multi_stage)
+        if sh:
+            return "## Detected hints\n" + sh
+        # Never invent Python advice for a project that is not Python: be honest instead.
+        return ("## Detected hints\n"
+                "The project type was NOT recognised automatically (no Python or Node project files at the top "
+                "level or one folder down). Do not assume Python or Node. Work out the language and layout from "
+                "the directory tree below: the app may live in a deeper folder, and files such as go.mod, "
+                "Cargo.toml or pom.xml identify other languages.\n"
+                f"All the general rules still apply: multi-stage build, small final image, non-root user, "
+                f"EXPOSE {TARGET_PORT} with the app listening on 0.0.0.0:{TARGET_PORT} (read the PORT variable), "
+                "a HEALTHCHECK without curl, and a CMD in exec form.")
     base = py_nested[0].parent if py_nested else root
     prefix = base.relative_to(root).as_posix() + "/" if base != root else ""
     deps = ""
@@ -422,6 +598,18 @@ def extract_dockerfile(reply: str) -> str | None:
 # --------------------------------------------------------------------------- #
 # 3. Never trust model output blindly: static checks
 # --------------------------------------------------------------------------- #
+def has_file_named(root: Path, name: str, max_depth: int = 4) -> bool:
+    """True if a file called `name` exists in the project (dependency and hidden folders skipped)."""
+    base = len(root.parts)
+    for d, dirs, files in os.walk(root):
+        if len(Path(d).parts) - base >= max_depth:
+            dirs[:] = []
+        dirs[:] = [x for x in dirs if x not in IGNORE_DIRS and not x.startswith(".")]
+        if name in files:
+            return True
+    return False
+
+
 def static_checks(df: str, root: Path | None = None, multi_stage: bool = True) -> list[str]:
     warns = []
     lines = [l.strip() for l in df.splitlines() if l.strip() and not l.startswith("#")]
@@ -438,8 +626,9 @@ def static_checks(df: str, root: Path | None = None, multi_stage: bool = True) -
         if name.lower() not in known and not name.isdigit() and not name.startswith("$"):
             if not re.search(rf"\b(useradd|adduser)\b[^\n]*\b{re.escape(name)}\b", df):
                 warns.append(f"USER {name} is never created (no useradd/adduser). The build "
-                             f"passes but the container will fail to start. Add: "
-                             f"RUN useradd --create-home {name} && chown -R {name} /app")
+                             f"passes but the container will fail to start. Add it in the stage that has the USER: "
+                             f"Debian/slim images: RUN useradd --create-home {name} && chown -R {name} /app ; "
+                             f"Alpine images (no useradd): RUN adduser -D {name}")
     if not any(l.upper().startswith("USER ") for l in lines):
         warns.append("No USER instruction: container runs as root.")
     if not any(l.upper().startswith(("CMD", "ENTRYPOINT")) for l in lines):
@@ -452,7 +641,7 @@ def static_checks(df: str, root: Path | None = None, multi_stage: bool = True) -
         warns.append("Possible secret hardcoded in ENV.")
     if "apt-get install" in df and "--no-install-recommends" not in df:
         warns.append("apt-get install without --no-install-recommends.")
-    has_req = bool(root and ((root / "requirements.txt").is_file() or any(root.glob("*/requirements.txt"))))
+    has_req = bool(root and has_file_named(root, "requirements.txt"))
     if root and not has_req and re.search(r"pip\s+install[^\n]*-r\s+requirements\.txt", df):
         warns.append("Missing file: pip install -r requirements.txt, but this project has no "
                      "requirements.txt. Install packages by name instead (see Detected hints).")
@@ -482,7 +671,15 @@ def static_checks(df: str, root: Path | None = None, multi_stage: bool = True) -
                 if not (root / s).exists():
                     warns.append(f"COPY source '{s}' does not exist in the project root "
                                  f"(top-level: {', '.join(sorted(p.name for p in root.iterdir())[:15])}).")
-    if re.search(r"^\s*RUN\s+.*\b(wget|curl)\b", df, re.M | re.I):
+    if root:
+        for sh in find_shell_scripts(root):
+            if sh.stat().st_size > 200_000 or not has_crlf(sh):
+                continue
+            if sh.name in df and not re.search(r"sed -i 's/\\r\$//'", df) and "dos2unix" not in df:
+                warns.append(f"{sh.relative_to(root).as_posix()} has Windows (CRLF) line endings: "
+                             f"inside the container its lines fail with ': not found'. Add right "
+                             f"after its COPY: RUN sed -i 's/\\r$//' {sh.name}")
+    if re.search(r"^\s*RUN\s+(?!.*\bapt-get\s+install\b).*\b(?:wget|curl)\s+(?:-[^\s]+\s+)*https?://", df, re.M | re.I):
         warns.append("RUN downloads something with wget/curl. Do not fetch project files "
                      "from the internet; use COPY of files that exist in the project.")
     stages = {m.lower() for m in re.findall(r"^\s*FROM\s+\S+\s+AS\s+(\S+)", df, re.I | re.M)}
@@ -520,6 +717,9 @@ def static_checks(df: str, root: Path | None = None, multi_stage: bool = True) -
                 warns.append(f"A virtualenv cannot be moved: copy {vsrc} to the same path ({vsrc}), not {vdst}.")
             if not re.search(r"ENV\s+PATH=\S*" + re.escape(vsrc) + r"/bin", df):
                 warns.append(f'The virtualenv is copied but PATH does not include it. Add: ENV PATH="{vsrc}/bin:$PATH"')
+    for bad_tag in sorted({m.group(1) for m in re.finditer(r"^\s*FROM\s+(golang:[\d.]+-slim\S*)", df, re.M | re.I)}):
+        warns.append(f"Image tag does not exist: {bad_tag}. Go images have no -slim variant. Use golang:1.22-alpine "
+                     "(or golang:1.22) for the BUILD stage only.")
     # ---- production policy: layer order, small final image, non-root final stage, port, health ----
     flat = re.sub(r"\\\n\s*", " ", df)
     stage_blocks = re.split(r"^\s*FROM\s+", flat, flags=re.M | re.I)[1:]
@@ -545,20 +745,26 @@ def static_checks(df: str, root: Path | None = None, multi_stage: bool = True) -
                          "so the container would run as root. Add a non-root USER in the final stage.")
         elif users and users[-1].lower() in ("root", "0"):
             warns.append("The final stage switches back to root. Use a non-root USER.")
-        if (re.match(r"(python|node|ruby|php|golang|rust|openjdk|eclipse-temurin|maven|gradle)(:|$)", img, re.I)
+        if re.match(r"(golang|rust|maven|gradle)(:|$)", img, re.I):
+            warns.append(f"The final base image {img} is a compiler image (hundreds of MB, ships the whole "
+                         "toolchain). Build in it, but make the FINAL stage a minimal runtime such as alpine:3.20 "
+                         "(or scratch/distroless for a static binary) and copy only the binary: "
+                         "COPY --from=builder /out/app /usr/local/bin/app")
+        elif (re.match(r"(python|node|ruby|php|openjdk|eclipse-temurin)(:|$)", img, re.I)
                 and not re.search(r"slim|alpine|distroless|scratch|jre|busybox", img, re.I)):
             warns.append(f"The final base image {img} is large. Use a small one: python:3.12-slim or "
                          "node:22-slim (or an -alpine variant).")
         hc = re.search(r"^\s*HEALTHCHECK\s+(?!NONE\b)(.*)$", last, re.M | re.I)
         if not hc:
-            warns.append("No HEALTHCHECK in the final stage. Add the python or node one-liner from the hints "
-                         "(slim images have no curl).")
+            warns.append("No HEALTHCHECK in the final stage. Python/Node: use the one-liner from the hints. "
+                         "Alpine images (any language): HEALTHCHECK CMD wget -q -O /dev/null "
+                         f"http://127.0.0.1:{TARGET_PORT}/ || exit 1 . Debian-slim images have neither curl nor wget.")
         else:
             body = hc.group(1)
             bad = r"\bcurl\b" if "alpine" in img.lower() else r"\b(curl|wget)\b"
             if re.search(bad, body):
                 warns.append("The HEALTHCHECK uses curl/wget, which this slim image does not have, so the check "
-                             "would always fail. Use the python or node one-liner from the hints.")
+                             "would always fail. Use a bash /dev/tcp check, python3 snippet, or the hints one-liner.")
             elif TARGET_PORT not in body:
                 warns.append(f"The HEALTHCHECK does not probe port {TARGET_PORT}.")
     ports = [p.split("/")[0] for e in re.findall(r"^\s*EXPOSE\s+(.+)$", flat, re.M | re.I) for p in e.split()]
@@ -717,7 +923,7 @@ def _main():
     args = ap.parse_args()
 
     TARGET_PORT = str(args.port)
-    print("dockergen v14 (multi-stage, port 8080, HEALTHCHECK, layer-order lint)")
+    print("dockergen v14.4 (multi-stage, port 8080, HEALTHCHECK, deep requirements lint)")
     think_flag = {"on": True, "off": False}.get(args.think, False if THINK_MODELS.search(args.model) else None)
     multi = not args.single_stage
     root = args.path.resolve()
@@ -770,7 +976,7 @@ def _main():
 
         blocking = [w for w in warns if w.startswith((
             "COPY source", "COPY --from", "RUN downloads", "Missing file", "Layer order", "EXPOSE",
-            "No HEALTHCHECK", "The HEALTHCHECK", "The FINAL stage", "The final base image"))]
+            "No HEALTHCHECK", "The HEALTHCHECK", "The FINAL stage", "The final base image", "Image tag"))]
         if blocking and attempt <= args.retries:
             print("Skipping docker build: the Dockerfile is statically broken. Asking the model to fix it.")
             messages.append({"role": "user", "content":
